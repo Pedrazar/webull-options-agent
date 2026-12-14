@@ -9,8 +9,10 @@
  *   Stage PUT (no shares held): sell a cash-secured put ~10% below the
  *   current price, 2-4 weeks out. If it expires worthless, sell another.
  *   If assigned, move to stage CALL.
- *   Stage CALL (shares held): sell a covered call ~10% above cost basis,
- *   2-4 weeks out. If it expires worthless, sell another. If called away,
+ *   Stage CALL (shares held): sell a covered call ~10% above the LOWER of
+ *   cost basis and current price, 2-4 weeks out. If the price reaches a
+ *   strike that is below cost basis, buy it back and sell a higher one
+ *   (roll up). If it expires worthless, sell another. If called away,
  *   move back to stage PUT.
  *   Either stage: close early at 50% of credit captured, checked every tick.
  */
@@ -29,9 +31,19 @@ import {
   getOrderDetail,
   OptionContract,
 } from "./optionsClient";
-import { reconcile, addCumulativePremium, loadPendingClose, setPendingClose, WheelState } from "./wheelState";
+import {
+  reconcile,
+  addCumulativePremium,
+  loadPendingClose,
+  setPendingClose,
+  loadPendingOpen,
+  setPendingOpen,
+  WheelState,
+} from "./wheelState";
+import { findUnresolvedExpiry, TradeEvent } from "./expiryRules";
 import { logTradeEvent } from "./tradeLogger";
 import { supervisorPause } from "./supervisorControl";
+import { callTargetStrike, shouldRollUp } from "./callRules";
 import { isMarketHoliday, isAtOrAfterMarketClose, waitForMarketOpen, todayNyDate } from "./marketHours";
 
 const SYMBOL = process.env.WHEEL_SYMBOL ?? "NVDA";
@@ -129,7 +141,9 @@ async function sellToOpen(
   accountId: string,
   optionType: "PUT" | "CALL",
   targetStrike: number,
-  preferAtOrBelow: boolean
+  preferAtOrBelow: boolean,
+  underlyingPrice: number,
+  costBasis: number | null = null
 ): Promise<SellResult> {
   // Supervisor pause switch: blocks NEW puts and covered calls only.
   // Buy-to-close and everything else keep running.
@@ -233,6 +247,21 @@ async function sellToOpen(
         reason: "order_not_filled",
         detail,
       });
+      if (!fill) {
+        setPendingOpen({
+          clientOrderId,
+          optionSymbol: contract.symbol,
+          optionType,
+          strike,
+          expiration,
+          contracts: CONTRACTS,
+          limitPrice: bid,
+          targetStrike,
+          underlyingPrice,
+          costBasis,
+          placedAt: new Date().toISOString(),
+        });
+      }
       return { ok: false };
     }
     return { ok: true, contract, creditPerContract: fill.filledPrice ?? bid, clientOrderId };
@@ -271,6 +300,7 @@ async function buyToClose(
       expirationDate: opt.expiration,
       limitPrice: ask,
       positionIntent: "BUY_TO_CLOSE",
+      legOutPositionId: opt.positionId,
     });
     // Same fix as the sell paths: prefer the confirmed fill over the
     // requested limit price. Same 2026-09-21 gate too — only report success
@@ -363,8 +393,133 @@ async function resolvePendingClose(client: WebullClient, accountId: string): Pro
   setPendingClose(null);
 }
 
+/** Checks a previously-unresolved SELL_TO_OPEN order. Logs the sale once the
+ * broker says FILLED; clears the record on CANCELLED/REJECTED or after a day
+ * (DAY orders can't outlive the session). Returns true while the order is
+ * still unresolved, so the caller doesn't sell a second time. */
+async function resolvePendingOpen(client: WebullClient, accountId: string): Promise<boolean> {
+  const pending = loadPendingOpen();
+  if (!pending) return false;
+
+  const detail = (await getOrderDetail(client, accountId, pending.clientOrderId)).orders?.[0];
+  const status = detail?.status;
+  const tooOld = Date.now() - new Date(pending.placedAt).getTime() > 24 * 3_600_000;
+  if (!status || !["FILLED", "CANCELLED", "REJECTED"].includes(status)) {
+    if (!tooOld) {
+      console.log(`[pending-open] ${pending.clientOrderId} still ${status ?? "unknown"}, not selling again this tick`);
+      return true;
+    }
+    console.log(`[pending-open] ${pending.clientOrderId} unresolved after 24h (${status ?? "unknown"}), clearing`);
+    setPendingOpen(null);
+    return false;
+  }
+
+  if (status === "FILLED") {
+    const filledPrice = detail?.filled_price ? parseFloat(detail.filled_price) : pending.limitPrice;
+    const totalCredit = filledPrice * pending.contracts * 100;
+    if (pending.optionType === "PUT") {
+      logTradeEvent({
+        event: "put_sold",
+        symbol: SYMBOL,
+        optionSymbol: pending.optionSymbol,
+        strike: pending.strike,
+        expiration: pending.expiration,
+        contracts: pending.contracts,
+        creditPerContract: filledPrice,
+        totalCredit,
+        clientOrderId: pending.clientOrderId,
+        underlyingPrice: pending.underlyingPrice,
+        targetStrike: pending.targetStrike,
+      });
+    } else {
+      logTradeEvent({
+        event: "call_sold",
+        symbol: SYMBOL,
+        optionSymbol: pending.optionSymbol,
+        strike: pending.strike,
+        expiration: pending.expiration,
+        contracts: pending.contracts,
+        creditPerContract: filledPrice,
+        totalCredit,
+        costBasis: pending.costBasis ?? 0,
+        clientOrderId: pending.clientOrderId,
+        targetStrike: pending.targetStrike,
+      });
+    }
+    console.log(`[pending-open] ${pending.clientOrderId} resolved FILLED @ ${filledPrice} — logged the late sale`);
+  } else {
+    console.log(`[pending-open] ${pending.clientOrderId} resolved ${status} — no position, nothing to log`);
+  }
+  setPendingOpen(null);
+  return false;
+}
+
+function readTradeEvents(): TradeEvent[] {
+  try {
+    return fs
+      .readFileSync(path.join(__dirname, "wheel-trades.jsonl"), "utf8")
+      .split("\n")
+      .filter((l) => l.trim())
+      .map((l) => JSON.parse(l) as TradeEvent);
+  } catch {
+    return [];
+  }
+}
+
+/** With no open option, settle anything the trade log says was sold, has
+ * expired, and was never closed/expired/assigned in the log — an option that
+ * expired and left the account between ticks (e.g. over a weekend) is
+ * otherwise never seen again and its credit never booked. Puts with shares
+ * now held were assigned; calls with no shares left were called away. */
+function settleExpiredOptions(state: WheelState): void {
+  for (const sold of findUnresolvedExpiry(readTradeEvents(), todayNyDate())) {
+    const optionSymbol = sold.optionSymbol!;
+    const isPut = sold.event === "put_sold";
+    const credit = sold.totalCredit ?? 0;
+    const contracts = sold.contracts ?? CONTRACTS;
+    const strike = sold.strike ?? 0;
+    if (isPut && state.shares > 0 && state.costBasis !== null) {
+      addCumulativePremium(credit);
+      logTradeEvent({
+        event: "put_assigned",
+        symbol: SYMBOL,
+        optionSymbol,
+        strike,
+        contracts,
+        shares: state.shares,
+        costBasis: state.costBasis,
+      });
+    } else if (!isPut && state.shares === 0) {
+      const shares = contracts * 100;
+      const costBasis = sold.costBasis ?? 0;
+      addCumulativePremium(credit);
+      logTradeEvent({
+        event: "call_assigned",
+        symbol: SYMBOL,
+        optionSymbol,
+        strike,
+        shares,
+        costBasis,
+        saleProceeds: strike * shares,
+        capitalGain: (strike - costBasis) * shares,
+        totalPremiumThisCycle: credit,
+      });
+    } else {
+      addCumulativePremium(credit);
+      logTradeEvent({
+        event: isPut ? "put_expired_worthless" : "call_expired_worthless",
+        symbol: SYMBOL,
+        optionSymbol,
+        creditReceived: credit,
+      });
+    }
+    console.log(`[settle] ${optionSymbol} expired ${sold.expiration} with no closing event in the log — settled from the trade log`);
+  }
+}
+
 export async function tick(client: WebullClient, accountId: string): Promise<void> {
   await resolvePendingClose(client, accountId);
+  const openOrderPending = await resolvePendingOpen(client, accountId);
   const state = await reconcile(client, accountId, SYMBOL);
   console.log(
     `[tick] stage=${state.stage} shares=${state.shares} costBasis=${state.costBasis ?? "n/a"} openOption=${
@@ -401,7 +556,17 @@ export async function tick(client: WebullClient, accountId: string): Promise<voi
           }`
         );
       }
-      if (currentPrice !== null && currentPrice <= threshold) {
+      // Roll up: the stock has reached a call struck below cost basis. Buy it
+      // back; the next tick sells a higher one off the new price.
+      let rollUp = false;
+      if (opt.optionType === "CALL" && state.costBasis !== null && opt.strike < state.costBasis) {
+        const price = await fetchUnderlyingPrice(client, []);
+        rollUp = price !== null && shouldRollUp(opt.strike, state.costBasis, price);
+        console.log(
+          `[roll] ${opt.optionSymbol}: price=${price === null ? "unavailable" : "$" + price.toFixed(2)} vs strike=$${opt.strike} (cost basis $${state.costBasis.toFixed(2)}) -> ${rollUp ? "ROLL UP" : "hold"}`
+        );
+      }
+      if (currentPrice !== null && (currentPrice <= threshold || rollUp)) {
         const result = await buyToClose(client, accountId, state, opt.optionType);
         if (result.ok) {
           const creditReceived = opt.creditPerContract * opt.contracts * 100;
@@ -450,8 +615,11 @@ export async function tick(client: WebullClient, accountId: string): Promise<voi
     return;
   }
 
-  // --- No open option: detect a just-completed assignment/call-away versus
-  // simply "nothing sold yet," then sell the next leg. ---
+  // --- No open option: book any expiry that happened while nothing was
+  // looking, then sell the next leg (unless an earlier sell is unconfirmed). ---
+  settleExpiredOptions(state);
+  if (openOrderPending) return;
+
   if (state.stage === "PUT") {
     if (state.shares > 0 && state.costBasis !== null) {
       // Shares appeared with no open put tracked — assignment happened
@@ -502,7 +670,7 @@ export async function tick(client: WebullClient, accountId: string): Promise<voi
       return;
     }
 
-    const sell = await sellToOpen(client, accountId, "PUT", targetStrike, true);
+    const sell = await sellToOpen(client, accountId, "PUT", targetStrike, true, price);
     if (sell.ok && sell.contract && sell.creditPerContract !== undefined) {
       const totalCredit = sell.creditPerContract * CONTRACTS * 100;
       logTradeEvent({
@@ -539,24 +707,36 @@ export async function tick(client: WebullClient, accountId: string): Promise<voi
       return;
     }
 
-    const targetStrike = state.costBasis * (1 + CALL_ITM_PCT);
+    const price = await fetchUnderlyingPrice(client, []);
+    if (price === null) {
+      logTradeEvent({
+        event: "guard_rejected",
+        symbol: SYMBOL,
+        stage: "CALL",
+        reason: "no_suitable_contract",
+        detail: "Could not determine current NVDA price",
+      });
+      return;
+    }
+
+    const targetStrike = callTargetStrike(state.costBasis, price, CALL_ITM_PCT);
     console.log(
-      `[decision] cost basis=$${state.costBasis.toFixed(2)}, ${(CALL_ITM_PCT * 100).toFixed(0)}%-above target strike=$${targetStrike.toFixed(2)} (will pick the closest available strike at or above this)`
+      `[decision] NVDA price=$${price.toFixed(2)}, cost basis=$${state.costBasis.toFixed(2)}, target call strike=$${targetStrike.toFixed(2)} (closest available strike at or above this)`
     );
     const chain = await getOptionChain(client, {
       underlyingSymbol: SYMBOL,
       optionType: "CALL",
       startDate: isoDateDaysFromNow(DTE_MIN),
       endDate: isoDateDaysFromNow(DTE_MAX),
-      strikePriceGte: state.costBasis, // hard guard baked into the query itself: never even consider a strike below cost basis
+      strikePriceGte: targetStrike,
     });
     if (chain.length === 0) {
       logTradeEvent({
         event: "guard_rejected",
         symbol: SYMBOL,
         stage: "CALL",
-        reason: "strike_below_cost_basis",
-        detail: `No CALL contracts at/above cost basis $${state.costBasis.toFixed(2)} in the ${DTE_MIN}-${DTE_MAX} DTE window`,
+        reason: "no_suitable_contract",
+        detail: `No CALL contracts at/above $${targetStrike.toFixed(2)} in the ${DTE_MIN}-${DTE_MAX} DTE window`,
       });
       return;
     }
@@ -566,15 +746,14 @@ export async function tick(client: WebullClient, accountId: string): Promise<voi
     const contract = pickStrike(sameExpiry, targetStrike, false);
     if (!expiration || !contract) return;
 
-    // Redundant defense-in-depth check against the guard already applied via
-    // strikePriceGte above — never trust a single layer for a hard rule.
-    if (parseFloat(contract.strike_price) < state.costBasis) {
+    // Never sell an in-the-money call, whatever the chain query returned.
+    if (parseFloat(contract.strike_price) <= price) {
       logTradeEvent({
         event: "guard_rejected",
         symbol: SYMBOL,
         stage: "CALL",
-        reason: "strike_below_cost_basis",
-        detail: `Picked strike ${contract.strike_price} is below cost basis ${state.costBasis} — refusing`,
+        reason: "no_suitable_contract",
+        detail: `Picked strike ${contract.strike_price} is not above the current price ${price} — refusing`,
       });
       return;
     }
@@ -608,6 +787,21 @@ export async function tick(client: WebullClient, accountId: string): Promise<voi
           : `order ${clientOrderId} for ${contract.symbol} did not reach a terminal status within the poll window`;
         console.warn(`[order] ${detail}`);
         logTradeEvent({ event: "guard_rejected", symbol: SYMBOL, stage: "CALL", reason: "order_not_filled", detail });
+        if (!fill) {
+          setPendingOpen({
+            clientOrderId,
+            optionSymbol: contract.symbol,
+            optionType: "CALL",
+            strike: parseFloat(contract.strike_price),
+            expiration,
+            contracts: CONTRACTS,
+            limitPrice: bid,
+            targetStrike,
+            underlyingPrice: price,
+            costBasis: state.costBasis,
+            placedAt: new Date().toISOString(),
+          });
+        }
         return;
       }
       const creditPerContract = fill.filledPrice ?? bid;

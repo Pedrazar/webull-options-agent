@@ -34,10 +34,11 @@ Working directory: C:\Users\pedra\projects\webull-options-agent (already your cw
 
 Strategy recap: sell a cash-secured PUT ~10% below NVDA's price (2-4 weeks
 out) to collect premium; if assigned, hold the shares and sell a covered
-CALL ~10% above cost basis (2-4 weeks out); if called away, go back to
+CALL ~10% above the lower of cost basis and current price (2-4 weeks out),
+rolling it up if the price reaches a strike below cost basis; if called away, go back to
 selling puts. Any open short option is closed early at 50% of the credit
 captured. Hard rules: never sell a put without enough cash to cover
-assignment, never sell a call below cost basis.
+assignment, never sell an in-the-money call. Calls below cost basis are allowed.
 
 Files to read:
 - wheel-trades.jsonl — one JSON object per line, append-only event log.

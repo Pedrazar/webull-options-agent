@@ -223,6 +223,8 @@ export interface BuildOptionOrderParams {
   limitPrice: number;
   positionIntent: PositionIntent;
   clientOrderId?: string;
+  /** Id of the multi-leg position this order closes one leg of. */
+  legOutPositionId?: string;
 }
 
 function buildSingleLegOrder(p: BuildOptionOrderParams): Record<string, unknown> {
@@ -240,6 +242,7 @@ function buildSingleLegOrder(p: BuildOptionOrderParams): Record<string, unknown>
     entrust_type: "QTY",
     limit_price: String(p.limitPrice),
     position_intent: p.positionIntent,
+    ...(p.legOutPositionId ? { leg_in_or_out: "LEG_OUT", position_id: p.legOutPositionId } : {}),
     legs: [
       {
         side: p.side,

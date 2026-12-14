@@ -34,6 +34,9 @@ export interface OpenOption {
    * field) once it was clear the broker reports its own cost basis directly
    * on every position — always broker-truth now, never self-tracked. */
   creditPerContract: number | null;
+  /** Set only when the option is part of a combined (multi-leg) position,
+   * e.g. COVERED_STOCK. Closing it then needs a LEG_OUT order naming this id. */
+  positionId?: string;
 }
 
 export interface WheelState {
@@ -62,7 +65,46 @@ export interface PendingClose {
   placedAt: string;
 }
 
+/** A SELL_TO_OPEN order whose fill couldn't be confirmed within the poll
+ * window. FOUND 2026-12-14: such an order can still fill later (the call
+ * sold that day did), leaving the position open but no put_sold/call_sold
+ * event in the log. resolvePendingOpen() in main.ts checks the order's real
+ * status each tick and logs the sale once it's FILLED. While one is
+ * outstanding, tick() does not sell again. */
+export interface PendingOpen {
+  clientOrderId: string;
+  optionSymbol: string;
+  optionType: "PUT" | "CALL";
+  strike: number;
+  expiration: string;
+  contracts: number;
+  limitPrice: number;
+  targetStrike: number;
+  underlyingPrice: number;
+  costBasis: number | null;
+  placedAt: string;
+}
+
 const STATE_PATH = path.join(__dirname, "wheel-state.json");
+
+export function loadPendingOpen(): PendingOpen | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
+    return raw.pendingOpen ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function setPendingOpen(pending: PendingOpen | null): void {
+  let raw: Record<string, unknown> = {};
+  try {
+    raw = JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
+  } catch {
+    // no snapshot yet — fine, start from empty
+  }
+  fs.writeFileSync(STATE_PATH, JSON.stringify({ ...raw, pendingOpen: pending }, null, 2));
+}
 
 function loadCumulativePremium(): number {
   try {
@@ -233,6 +275,7 @@ export function parseWheelPositions(positions: Position[], symbol: string): Pars
           optionType,
           contracts: Math.abs(qty),
           creditPerContract: credit === null ? null : Math.abs(credit),
+          ...(multiLeg && p.position_id ? { positionId: String(p.position_id) } : {}),
         });
       } else {
         if (!multiLeg && String(p.instrument_type ?? "").toUpperCase() === "OPTION") {
@@ -284,10 +327,11 @@ export async function reconcile(client: WebullClient, accountId: string, symbol:
   // write would otherwise silently drop it, since it overwrites the whole
   // file rather than merging — same pattern as cumulativePremium above.
   const pendingClose = loadPendingClose();
+  const pendingOpen = loadPendingOpen();
   const state: WheelState = { stage, openOption, shares, costBasis, cumulativePremium };
   fs.writeFileSync(
     STATE_PATH,
-    JSON.stringify({ ...state, pendingClose, updatedAt: new Date().toISOString() }, null, 2)
+    JSON.stringify({ ...state, pendingClose, pendingOpen, updatedAt: new Date().toISOString() }, null, 2)
   );
   return state;
 }

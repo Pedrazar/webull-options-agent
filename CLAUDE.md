@@ -41,6 +41,39 @@ Task Scheduler jobs were then registered the same day. **See the
 2026-09-09 status update below for what happened on the first real
 scheduled run** — a real fill, and a same-day bugfix.
 
+## Status update — 2026-12-10 (calls below cost basis + roll up)
+
+User decision: the "never sell a call below cost basis" rule is dropped
+(it still appears in older sections below). Call target is now 10% above
+the LOWER of cost basis and current price, and never in the money. If the
+price reaches a strike that is below cost basis, the call is bought back
+and the next tick sells a higher one (`callRules.ts`, tested by `npx tsx
+testCallRules.ts`). A roll can cost a net debit.
+
+**Leg Out**: buy-to-close of a covered call was rejected from at least
+2026-11-30 with `OPENAPI_ORDER_CLOSE_TARGET_IN_MULTI_LEG_NOT_ALLOWED`
+("use the 'Leg Out' feature"). `optionsClient.ts` now sends
+`leg_in_or_out: "LEG_OUT"` plus the combined position's `position_id`
+(read by `parseWheelPositions`). A sandbox PREVIEW accepts it
+(`testLegOutPreview.ts`), but the plain close also passed preview, so the
+first real close after the 2026-12-14 deploy is the actual verification —
+check the Actions log for `[order] BUY_TO_CLOSE` errors.
+
+**Two logging bugs fixed (found 2026-12-14)**:
+- An option that expired and left the account over a weekend was never
+  seen by tick(), so its credit was never booked (the 12/11 call's $280).
+  With no open option, `settleExpiredOptions()` now settles any sold option
+  whose expiry has passed and has no closing event in the log
+  (`expiryRules.ts`, `npx tsx testExpiryRules.ts`): put with shares now
+  held = `put_assigned`, call with no shares = `call_assigned`, else
+  expired worthless. It books the credit and only looks 14 days back.
+- A sell whose fill wasn't confirmed in the poll window but filled later
+  logged only `order_not_filled`, never `call_sold`/`put_sold`. It is now
+  stored as `pendingOpen` in `wheel-state.json`; `resolvePendingOpen()`
+  logs the sale when the broker says FILLED, and no second sell happens
+  while one is unresolved. The 2026-12-14 NVDA270108C00215000 sale
+  (order fb2b30b6…) predates this and is not backfilled in the log.
+
 ## Status update — 2026-11-18 (covered-call shape confirmed live)
 
 The fail-closed reconcile from 11-17 did its job: the first tick refused
