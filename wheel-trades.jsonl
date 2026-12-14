@@ -38,3 +38,4 @@
 {"ts":"2026-11-13T20:30:20.392Z","event":"put_expired_worthless","symbol":"NVDA","optionSymbol":"NVDA261113P00195000","creditReceived":580}
 {"ts":"2026-11-13T20:45:21.069Z","event":"put_expired_worthless","symbol":"NVDA","optionSymbol":"NVDA261113P00195000","creditReceived":580}
 {"ts":"2026-11-16T14:30:28.213Z","event":"call_sold","symbol":"NVDA","optionSymbol":"NVDA261211C00215000","strike":215,"expiration":"2026-12-11","contracts":5,"creditPerContract":0.56,"totalCredit":280,"costBasis":193.84,"clientOrderId":"e727b103d70048c4bdbf5a098bf4691c","targetStrike":213.22400000000002}
+{"ts":"2026-12-14T14:30:35.326Z","event":"guard_rejected","symbol":"NVDA","stage":"CALL","reason":"order_not_filled","detail":"order fb2b30b616db442595f9b4dfd2d56b94 for NVDA270108C00215000 did not reach a terminal status within the poll window"}

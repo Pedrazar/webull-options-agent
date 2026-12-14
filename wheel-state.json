@@ -1,16 +1,9 @@
 {
   "stage": "CALL",
-  "openOption": {
-    "optionSymbol": "NVDA261211C00215000",
-    "strike": 215,
-    "expiration": "2026-12-11",
-    "optionType": "CALL",
-    "contracts": 5,
-    "creditPerContract": 0.56
-  },
+  "openOption": null,
   "shares": 500,
   "costBasis": 193.84,
   "cumulativePremium": 1650,
   "pendingClose": null,
-  "updatedAt": "2026-12-11T20:45:23.969Z"
+  "updatedAt": "2026-12-14T14:30:27.977Z"
 }
