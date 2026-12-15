@@ -6,11 +6,13 @@
     "expiration": "2027-01-08",
     "optionType": "CALL",
     "contracts": 5,
-    "creditPerContract": 0.02
+    "creditPerContract": 0.02,
+    "positionId": "UTI4OGM9NSIB2SLAGR2UEHU7AB"
   },
   "shares": 500,
   "costBasis": 193.84,
   "cumulativePremium": 1650,
   "pendingClose": null,
-  "updatedAt": "2026-12-14T20:45:19.672Z"
+  "pendingOpen": null,
+  "updatedAt": "2026-12-15T14:30:31.631Z"
 }
