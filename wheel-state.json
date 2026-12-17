@@ -1,18 +1,18 @@
 {
   "stage": "CALL",
   "openOption": {
-    "optionSymbol": "NVDA270108C00215000",
-    "strike": 215,
-    "expiration": "2027-01-08",
+    "optionSymbol": "NVDA270115C00130000",
+    "strike": 130,
+    "expiration": "2027-01-15",
     "optionType": "CALL",
     "contracts": 5,
-    "creditPerContract": 0.02,
-    "positionId": "UTI4OGM9NSIB2SLAGR2UEHU7AB"
+    "creditPerContract": 6.25,
+    "positionId": "96HAB8IH8G4IFKPSRN8T7QE98A"
   },
   "shares": 500,
   "costBasis": 193.84,
   "cumulativePremium": 1650,
   "pendingClose": null,
   "pendingOpen": null,
-  "updatedAt": "2026-12-16T20:45:27.739Z"
+  "updatedAt": "2026-12-17T14:30:22.706Z"
 }
